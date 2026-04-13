@@ -65,6 +65,27 @@ class Pipe:
             default=300,
             description="Timeout em segundos para a requisição à API do RAG.",
         )
+        CREATE_FOLLOW_UPS: bool = Field(
+            default=True,
+            description=(
+                "Permitir que o Open WebUI gere follow-ups sugeridos após cada resposta. "
+                "Se desabilitado, a request de follow-up é ignorada e retorna lista vazia."
+            ),
+        )
+        CREATE_TITLE: bool = Field(
+            default=True,
+            description=(
+                "Permitir que o Open WebUI gere um título para a conversa. "
+                "Se desabilitado, a request de título é ignorada e retorna string vazia."
+            ),
+        )
+        CREATE_TAGS: bool = Field(
+            default=True,
+            description=(
+                "Permitir que o Open WebUI gere tags para a conversa. "
+                "Se desabilitado, a request de tags é ignorada e retorna lista vazia."
+            ),
+        )
 
     # =========================================================================
     # INICIALIZAÇÃO
@@ -84,7 +105,7 @@ class Pipe:
     # HELPER DE STATUS — caixa suspensa do Open WebUI
     # =========================================================================
 
-    def _status(self, message: str = "", done: bool = False) -> Dict:
+    def _status(self, message: str = "", status: str = "in_progress", done: bool = False) -> Dict:
         """Emite um evento de status para o Open WebUI.
 
         Open WebUI exibe esses eventos numa caixa suspensa colapsável
@@ -92,18 +113,52 @@ class Pipe:
 
         Args:
             message: Texto a exibir na caixa de status. String vazia limpa o status.
+            status: Status do evento (opcional).
             done: True indica que o processamento terminou (ícone de check).
         """
         return {
             "event": {
                 "type": "status",
-                "data": {"description": message, "done": done},
+                "data": {"status": status, 
+                         "description": message,  
+                         "done": done},
             }
         }
 
     # =========================================================================
+    # CLASSIFICADOR DE REQUEST
+    # =========================================================================
+
+    def _classify_request(self, question: str) -> str:
+        """Identifica qual das 4 categorias de request o Open WebUI está enviando.
+
+        O Open WebUI sempre preficia tasks de sistema com '### Task:\n'.
+        O padrão foi identificado a partir dos prompts reais enviados pelo Open WebUI.
+
+        Returns:
+            'user_message' | 'follow_ups' | 'title' | 'tags'
+        """
+        if not question.startswith("### Task:\n"):
+            return "user_message"
+        if "follow-up" in question or '"follow_ups"' in question:
+            return "follow_ups"
+        if "word title" in question or '"title"' in question:
+            return "title"
+        if "broad tags" in question or '"tags"' in question:
+            return "tags"
+        # Task genérica desconhecida — trata como mensagem do usuário
+        return "user_message"
+
+    # =========================================================================
     # PIPE PRINCIPAL
     # =========================================================================
+
+    # Stubs retornados quando uma task do sistema está desabilitada via Valve
+    _DISABLED_STUBS = {
+        "follow_ups": '{"follow_ups": []}',
+        "title": '{"title": ""}',
+        "tags": '{"tags": []}',
+    }
 
     async def pipe(
         self,
@@ -113,9 +168,13 @@ class Pipe:
     ) -> AsyncGenerator[Union[str, Dict], None]:
         """
         Ponto de entrada do pipeline.
-        Extrai a última mensagem do usuário e despacha para o Agentic RAG.
+
+        Classifica a request antes de enviá-la ao agente:
+        - user_message → fluxo RAG completo com status e fontes
+        - follow_ups / title / tags → encaminha ao agente sem UI de steps;
+          se a valve correspondente estiver desabilitada, retorna stub JSON
+          imediatamente sem chamar a API.
         """
-        # Extrai a última mensagem do usuário
         messages = body.get("messages", [])
         if not messages:
             yield "❌ Nenhuma mensagem fornecida."
@@ -126,15 +185,33 @@ class Pipe:
             yield "❌ Mensagem vazia."
             return
 
-        # Status inicial enquanto aguarda a primeira resposta da API
-        yield self._status("🤖 Agentic RAG processando sua pergunta...")
+        request_type = self._classify_request(question)
+        logger.info(f"Request classificada como: {request_type!r}")
 
-        # Delega para o streaming
+        # Verifica se a task do sistema está habilitada
+        if request_type in self._DISABLED_STUBS:
+            valve_enabled = {
+                "follow_ups": self.valves.CREATE_FOLLOW_UPS,
+                "title": self.valves.CREATE_TITLE,
+                "tags": self.valves.CREATE_TAGS,
+            }[request_type]
+            if not valve_enabled:
+                logger.info(f"Task '{request_type}' desabilitada — retornando stub")
+                yield self._DISABLED_STUBS[request_type]
+                return
+
+        # Para mensagens do usuário: exibe status de processamento e RAG steps
+        # Para tasks do sistema (follow_ups / title / tags): sem UI de RAG
+        is_system_task = request_type != "user_message"
+
+        if not is_system_task:
+            yield self._status("🤖 Agentic RAG processando sua pergunta...")
+
         async for chunk in self._stream_response(
             question=question,
             api_url=self.valves.RAG_API_URL,
-            show_steps=self.valves.SHOW_RAG_STEPS,
-            show_sources=self.valves.SHOW_SOURCES,
+            show_steps=self.valves.SHOW_RAG_STEPS and not is_system_task,
+            show_sources=self.valves.SHOW_SOURCES and not is_system_task,
             timeout=self.valves.REQUEST_TIMEOUT,
         ):
             yield chunk
@@ -194,6 +271,8 @@ class Pipe:
                     continue
 
                 event_type = event.event
+
+                logging.info(f"Evento recebido: {event_type} | Dados: {data}")
 
                 # ----------------------------------------------------------
                 # rag_started — Início do processamento
@@ -260,8 +339,9 @@ class Pipe:
                     token = data.get("token", "")
                     if token:
                         if not streaming_started:
-                            # Limpa o status antes do primeiro token
-                            yield self._status("🧠 Gerando resposta...", done=True)
+                            if show_steps:
+                                # Limpa o status antes do primeiro token
+                                yield self._status("🧠 Gerando resposta...", done=True)
                             streaming_started = True
                         yield token
 
@@ -307,20 +387,26 @@ class Pipe:
                             retries_info = " | ".join(parts)
                             yield self._status(
                                 f"✅ Concluído" + (f" | {retries_info}" if retries_info else ""),
+                                status="complete",
                                 done=True,
                             )
                         else:
-                            yield self._status("", done=True)
+                            yield self._status("", status="complete", done=True)
                         yield final_generation
                     else:
-                        # Tokens já foram transmitidos — apenas status final (já limpo)
+                        # Tokens já foram transmitidos — emite status final
                         if show_steps:
                             parts = []
                             if retries > 0:
                                 parts.append(f"{retries} reescrita(s)")
                             if hall_retries > 0:
                                 parts.append(f"{hall_retries} regeneração(ies)")
-                            # Não emitimos novo status pois já foi limpo no primeiro token
+                            retries_info = " | ".join(parts)
+                            yield self._status(
+                                "✅ Resposta gerada" + (f" | {retries_info}" if retries_info else ""),
+                                status="complete",
+                                done=True,
+                            )
 
                     # Fontes sempre emitidas como texto no chat
                     if show_sources and final_sources:
