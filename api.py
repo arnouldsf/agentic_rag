@@ -21,7 +21,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from config import LLM_GENERATION_MODEL, LLM_GRADER_MODEL, QDRANT_COLLECTION, QDRANT_URL
+from config import (
+    LLM_GENERATION_MODEL,
+    LLM_GRADER_MODEL,
+    QDRANT_COLLECTION,
+    QDRANT_URL,
+    get_langfuse_handler,
+)
 from graph.graph import get_rag_graph
 
 logging.basicConfig(
@@ -40,8 +46,9 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Agentic RAG API",
     description=(
-        "API para o Agentic RAG usando LangGraph + Groq + Qdrant. "
-        "Implementa Corrective RAG (CRAG) e Adaptive RAG com streaming SSE."
+        "API para o Agentic RAG usando LangGraph + LiteLLM + Qdrant. "
+        "Implementa Corrective RAG (CRAG) e Adaptive RAG com streaming SSE. "
+        "Traces registrados no Langfuse."
     ),
     version="1.0.0",
     docs_url="/docs",
@@ -104,7 +111,11 @@ def _chunk_text(text: str, chunk_size: int = 4) -> list[str]:
     return chunks
 
 
-async def stream_rag_v2(question: str) -> AsyncGenerator[str, None]:
+async def stream_rag_v2(
+    question: str,
+    chat_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> AsyncGenerator[str, None]:
     """
     Executa o grafo RAG via graph.astream(stream_mode="updates") e emite
     eventos SSE em tempo real. Usa asyncio.timeout como rede de segurança
@@ -140,12 +151,14 @@ async def stream_rag_v2(question: str) -> AsyncGenerator[str, None]:
 
     try:
         graph = get_rag_graph()
+        langfuse_handler = get_langfuse_handler(session_id=chat_id, user_id=user_id)
 
         # Timeout de 180s: previne hang infinito causado por LangGraph
         # não fechar o generator em alguns casos de edge (generate_direct → END).
         async with asyncio.timeout(180):
             async for event in graph.astream(
                 {"question": question, "retries": 0, "hallucination_retries": 0},
+                config={"callbacks": [langfuse_handler]},
                 stream_mode="updates",
             ):
                 # LangGraph 1.x pode emitir o estado final como {"__end__": state}
@@ -280,8 +293,9 @@ async def chat_stream(request: ChatRequest):
     Envia uma pergunta e recebe os eventos do Agentic RAG em tempo real
     via Server-Sent Events (SSE). Cada evento representa um passo do grafo.
     """
+    print(f'request: {request}')
     return StreamingResponse(
-        stream_rag_v2(request.question),
+        stream_rag_v2(request.question, chat_id=request.chat_id, user_id=request.user_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -301,8 +315,10 @@ async def chat(request: ChatRequest):
     """Envia uma pergunta e aguarda a resposta completa (sem streaming)."""
     try:
         graph = get_rag_graph()
+        langfuse_handler = get_langfuse_handler(session_id=request.chat_id, user_id=request.user_id)
         final_state = await graph.ainvoke(
             {"question": request.question, "retries": 0, "hallucination_retries": 0},
+            config={"callbacks": [langfuse_handler]},
         )
 
         docs = final_state.get("documents", [])

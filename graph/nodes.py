@@ -97,8 +97,16 @@ def query_router(state: RAGState) -> dict:
     - 'direct': resposta direta sem RAG (saudações, conhecimento geral)
 
     Usa o modelo leve (grader) para eficiência.
+    Tasks de sistema do Open WebUI (prefixo '### Task:\\n') são roteadas
+    diretamente sem chamar o LLM.
     """
     logger.info("🔀 [query_router] Classificando query...")
+
+    # Fast-path: tasks de sistema do Open WebUI nunca precisam do vectorstore.
+    # Evita chamar o LLM desnecessariamente para follow-ups, títulos e tags.
+    if state["question"].startswith("### Task:\n"):
+        logger.info("   → Sistema task detectada → direct (fast-path)")
+        return {"route": "direct", "retries": 0}
 
     llm = get_llm_grader()
     structured_llm = llm.with_structured_output(RouteDecision)
